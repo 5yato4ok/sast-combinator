@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 #: connector rewrites its recovery state once per gateway poll, so reading faster only costs
 #: file reads and tells the caller nothing new.
 _PROGRESS_POLL_SECONDS = 2.0
+_CONNECTOR_REMOVAL_TIMEOUT_SECONDS = 30
 
 _CONNECTOR_INPUT = "/run/aist/input.json"
 _CONNECTOR_OUTPUT = "/run/aist/output"
@@ -228,6 +229,11 @@ class DastExecutor:
         if execution.ca_file is not None and not execution.ca_file.is_file():
             raise ValueError("DAST CA file does not exist")
 
+        resuming = execution.recovery is not None and execution.recovery.run_id is not None
+        if resuming:
+            # SIGTERM asks the provider to stop. Detach an orphan before reusing its name or files.
+            self._remove_orphan_connector(execution.pipeline_id)
+
         execution.workspace.mkdir(parents=True, exist_ok=True)
         input_path = execution.workspace / "input.json"
         output_dir = execution.workspace / "output"
@@ -283,7 +289,7 @@ class DastExecutor:
                     user=user,
                 )
         except subprocess.CalledProcessError as exc:
-            self._cleanup_connector_container(execution.pipeline_id)
+            self._cleanup_connector_container(execution)
             if exc.returncode == CONNECTOR_EXIT_LOCAL_SETUP:
                 detail = "DAST connector could not start on this host"
                 raise DastExecutionLocalFailure(detail) from exc
@@ -301,7 +307,7 @@ class DastExecutor:
                 telemetry=DastExecutionTelemetry.empty(),
             )
         except BaseException:
-            self._cleanup_connector_container(execution.pipeline_id)
+            self._cleanup_connector_container(execution)
             raise
 
         result_path = output_dir / "result.json"
@@ -336,15 +342,33 @@ class DastExecutor:
             )
         return result
 
-    def _cleanup_connector_container(self, pipeline_id: str) -> None:
+    def _remove_orphan_connector(self, pipeline_id: str) -> None:
+        """SIGKILL and remove only the old observer, leaving its provider run alive."""
+        name = docker_utils.construct_container_name(self._connector_image, pipeline_id)
+        detail = "Could not detach the previous DAST connector"
+        try:
+            result = subprocess.run(
+                ["docker", "rm", "--force", name],
+                text=True, capture_output=True, check=False, timeout=_CONNECTOR_REMOVAL_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise DastExecutionIncomplete(detail) from exc
+        if result.returncode and "No such container:" not in result.stderr:
+            raise DastExecutionIncomplete(detail)
+
+    def _cleanup_connector_container(self, execution: DastExecutionInput) -> None:
         """Remove the connector container this executor started, and nothing else.
 
         `docker run --rm` covers ordinary exits; this catches what an interrupted `docker run`
         leaves behind, whose name would block the next attempt. Scoped to one exact name because a
         pipeline-id match also covers the VPN sidecar, which belongs to the caller's context.
+        Only explicit cancellation may send SIGTERM: even a first attempt can already own a provider run.
         """
+        if not execution.stop_requested:
+            self._remove_orphan_connector(execution.pipeline_id)
+            return
         docker_utils.cleanup_container(
-            docker_utils.construct_container_name(self._connector_image, pipeline_id),
+            docker_utils.construct_container_name(self._connector_image, execution.pipeline_id),
         )
 
     def _align_handoff_identity(self, mounted: list[Path]) -> str | None:

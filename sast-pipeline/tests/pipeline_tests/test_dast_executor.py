@@ -2,17 +2,31 @@ import json
 import subprocess
 import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
+from pipeline import docker_utils as du
+from pipeline.dast import executor as dast_executor
+from pipeline.dast.connector import DastConnector, DastGatewayClient
 from pipeline.dast.contracts import (
+    CONNECTOR_EXIT_LOCAL_SETUP,
+    DastConnectorInput,
     DastConnectorOutcome,
     DastConnectorOutcomeState,
+    DastLogPage,
     DastRecoveryState,
+    DastRunState,
+    DastRunStatus,
     DastStartCommand,
+    DastTerminalResult,
 )
-from pipeline.dast.contracts import CONNECTOR_EXIT_LOCAL_SETUP
-from pipeline.dast.executor import DastExecutionInput, DastExecutionLocalFailure, DastExecutor
+from pipeline.dast.executor import (
+    DastExecutionIncomplete,
+    DastExecutionInput,
+    DastExecutionLocalFailure,
+    DastExecutor,
+)
 
 CONNECTOR_CONTAINER = "sast_aist-dast-connector_v2_pipeline-123"
 
@@ -28,6 +42,10 @@ def _unprivileged_writer_without_docker(monkeypatch):
     monkeypatch.setattr("pipeline.dast.executor.docker_utils.image_runtime_user", lambda image: None)
     monkeypatch.setattr("pipeline.dast.executor.os.geteuid", lambda: UNPRIVILEGED_UID)
     monkeypatch.setattr("pipeline.dast.executor.os.getegid", lambda: UNPRIVILEGED_UID)
+    monkeypatch.setattr(
+        "pipeline.dast.executor.subprocess.run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, stdout="", stderr=""),
+    )
 
 
 def _command():
@@ -163,28 +181,43 @@ def test_executor_uses_shared_container_logging_and_vpn_namespace_without_secret
     assert "certificate-material" not in json.dumps(connector_input)
 
 
-def test_executor_cleans_up_only_its_own_connector_container_on_interrupt(monkeypatch, tmp_path):
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("stop_requested", [False, True])
+def test_executor_cleans_up_only_its_own_connector_container_on_interrupt(
+    monkeypatch, tmp_path, interruption, stop_requested,
+):
     """Cleaning up by pipeline-id substring also matched ``aist-vpn-<pipeline_id>``, its owner's."""
-    execution = _execution(tmp_path)
+    execution = _execution(tmp_path, stop_requested=stop_requested)
     cleaned = []
     swept = []
-    monkeypatch.setattr(
-        "pipeline.dast.executor.docker_utils.run_pipeline_container",
-        lambda **kwargs: (_ for _ in ()).throw(KeyboardInterrupt()),
-    )
+    removed = []
+
+    def run_container(**_kwargs):
+        recovery = DastRecoveryState.initial(execution.command).for_run("run-123").with_cursor(7)
+        (execution.workspace / "output" / "recovery.json").write_text(json.dumps(recovery.to_wire()))
+        raise interruption
+
+    def remove(command, **kwargs):
+        removed.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("pipeline.dast.executor.docker_utils.run_pipeline_container", run_container)
+    monkeypatch.setattr("pipeline.dast.executor.subprocess.run", remove)
     monkeypatch.setattr("pipeline.dast.executor.docker_utils.cleanup_container", cleaned.append)
     monkeypatch.setattr("pipeline.dast.executor.docker_utils.cleanup_pipeline_containers", swept.append)
 
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(interruption):
         _executor().execute(execution)
 
-    assert cleaned == [CONNECTOR_CONTAINER]
+    assert cleaned == ([CONNECTOR_CONTAINER] if stop_requested else [])
+    assert removed == ([] if stop_requested else [["docker", "rm", "--force", CONNECTOR_CONTAINER]])
     assert swept == []
 
 
-def test_executor_returns_typed_unreachable_outcome_with_persisted_recovery(monkeypatch, tmp_path):
+@pytest.mark.parametrize("resuming", [False, True])
+def test_executor_returns_typed_unreachable_outcome_with_persisted_recovery(monkeypatch, tmp_path, resuming):
     recovery = DastRecoveryState.initial(_command()).for_run("run-123").with_cursor(7)
-    execution = _execution(tmp_path, recovery=recovery)
+    execution = _execution(tmp_path, recovery=recovery if resuming else None)
     cleaned = []
 
     def run_container(**_kwargs):
@@ -200,7 +233,7 @@ def test_executor_returns_typed_unreachable_outcome_with_persisted_recovery(monk
     assert result.outcome.state is DastConnectorOutcomeState.UNREACHABLE
     assert result.recovery == recovery
     assert result.terminal_result is None
-    assert cleaned == [CONNECTOR_CONTAINER]
+    assert cleaned == []
 
 
 def test_executor_rejects_group_readable_token_file_before_container_start(monkeypatch, tmp_path):
@@ -280,7 +313,7 @@ def test_executor_reports_a_local_setup_failure_instead_of_an_unreachable_provid
     with pytest.raises(DastExecutionLocalFailure):
         _executor().execute(execution)
 
-    assert cleaned == [CONNECTOR_CONTAINER]
+    assert cleaned == []
 
 
 def test_dast_common_catalog_declaration_is_standalone_not_a_sast_analyzer():
@@ -317,6 +350,74 @@ def test_executor_serializes_explicit_recovery_without_source_or_analyzer_pipeli
     assert "analyzers" not in connector_input
 
 
+@pytest.mark.parametrize("stop_requested", [False, True])
+def test_resume_removes_orphan_and_only_stops_provider_on_explicit_cancel(monkeypatch, tmp_path, stop_requested):
+    recovery = DastRecoveryState.initial(_command()).for_run("run-123").with_cursor(17)
+    execution = _execution(tmp_path, recovery=recovery, stop_requested=stop_requested)
+    orphan = [True]
+    gateway = Mock(spec=DastGatewayClient)
+    running = DastRunStatus("run-123", "pipeline-123", DastRunState.RUNNING, None, None, False)
+    finished = DastRunStatus("run-123", "pipeline-123", DastRunState.SUCCEEDED, None, None, True)
+    gateway.status.side_effect = [running, finished]
+    gateway.stop.return_value = running
+    gateway.logs.return_value = DastLogPage((), 17, False)
+    gateway.result.return_value = DastTerminalResult.from_wire(_terminal_result())
+
+    def docker_run(command, **kwargs):
+        if command[:3] == ["docker", "rm", "--force"]:
+            assert command[3:] == [CONNECTOR_CONTAINER]
+            orphan[0] = False
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    def graceful_cleanup(container):
+        assert container == CONNECTOR_CONTAINER
+        gateway.stop(recovery.run_id)
+
+    def run_container(**_kwargs):
+        if orphan[0]:
+            raise subprocess.CalledProcessError(125, ["docker", "run"], stderr="container name is in use")
+        payload = json.loads((execution.workspace / "input.json").read_text())
+        assert payload["recovery"] == recovery.to_wire()
+        connector = DastConnector(gateway=gateway, output_dir=execution.workspace / "output", sleep=lambda _: None)
+        connector.run(DastConnectorInput.from_wire(payload))
+
+    monkeypatch.setattr("pipeline.dast.executor.subprocess.run", docker_run)
+    monkeypatch.setattr("pipeline.dast.executor.docker_utils.cleanup_container", graceful_cleanup)
+    monkeypatch.setattr("pipeline.dast.executor.docker_utils.run_pipeline_container", run_container)
+
+    result = _executor().execute(execution)
+
+    gateway.start.assert_not_called()
+    gateway.logs.assert_called_with("run-123", cursor=17)
+    assert result.recovery == recovery
+    if stop_requested:
+        gateway.stop.assert_called_once_with("run-123")
+        assert result.outcome.state is DastConnectorOutcomeState.STOP_PENDING
+    else:
+        gateway.stop.assert_not_called()
+        assert result.terminal_result.status == "succeeded"
+
+
+@pytest.mark.parametrize("failure", [
+    subprocess.CompletedProcess(["docker"], 1, stdout="", stderr="daemon unavailable"),
+    subprocess.TimeoutExpired(["docker"], 30),
+])
+def test_resume_does_not_start_or_gracefully_stop_when_orphan_removal_fails(monkeypatch, tmp_path, failure):
+    execution = _execution(tmp_path, recovery=DastRecoveryState.initial(_command()).for_run("run-123"))
+    run_container = Mock()
+    graceful_cleanup = Mock()
+    remove = Mock(side_effect=failure) if isinstance(failure, Exception) else Mock(return_value=failure)
+    monkeypatch.setattr("pipeline.dast.executor.subprocess.run", remove)
+    monkeypatch.setattr("pipeline.dast.executor.docker_utils.run_pipeline_container", run_container)
+    monkeypatch.setattr("pipeline.dast.executor.docker_utils.cleanup_container", graceful_cleanup)
+
+    with pytest.raises(DastExecutionIncomplete, match="detach"):
+        _executor().execute(execution)
+
+    run_container.assert_not_called()
+    graceful_cleanup.assert_not_called()
+
+
 def test_executor_rejects_success_without_current_telemetry_artifact(monkeypatch, tmp_path):
     execution = _execution(tmp_path)
 
@@ -341,9 +442,6 @@ def test_executor_rebuilds_a_connector_image_left_from_an_older_revision(monkeyp
     including the ones carrying a stop request. Rebuilding is decided by what the image was built
     from, not by whether the daemon has something under that name.
     """
-    import pipeline.docker_utils as du
-    from pipeline.dast import executor as dast_executor
-
     # The autouse fixture replaces this exact module attribute. Undo it before capturing the real
     # implementation; otherwise `du.ensure_image` is the fixture's no-op and this test proves nothing.
     monkeypatch.undo()
@@ -377,9 +475,6 @@ def test_executor_rebuilds_a_connector_image_left_from_an_older_revision(monkeyp
 
 def test_connector_source_digest_covers_every_file_the_connector_image_copies():
     """The digest is only as good as the file list: a copied file left out of it can still drift."""
-    import pipeline.docker_utils as du
-    from pipeline.dast import executor as dast_executor
-
     dockerfile = PROJECT_ROOT / "Dockerfiles" / "dast_connector" / "Dockerfile"
     runtime_stage = dockerfile.read_text(encoding="utf-8").split("FROM runtime AS test")[0]
     copied = {

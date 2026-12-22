@@ -5,7 +5,14 @@ FROM alpine:3.20
 # bash       — entrypoint script
 # tinyproxy  — HTTP/HTTPS CONNECT proxy; replaces microsocks which crashes on
 #              Alpine/musl libc when resolving hostnames via VPN-pushed DNS.
-RUN apk add --no-cache openvpn iproute2 bash tinyproxy
+# setpriv    — starts OpenVPN as aistvpn with only the network capabilities it needs
+# iptables   — keeps OpenVPN's own sockets off the platform network
+RUN apk add --no-cache openvpn iproute2 bash tinyproxy setpriv iptables \
+ # A tenant-supplied profile may name any plugin; with none in the image there is nothing to load.
+ && rm -rf /usr/lib/openvpn/plugins \
+ # OpenVPN's own user, with a uid no builder sharing the network namespace is likely to run as:
+ # a file a profile makes OpenVPN write can never be one root later runs.
+ && adduser -D -H -s /sbin/nologin -u 64117 aistvpn
 
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh

@@ -106,12 +106,13 @@ Is usable OpenVPN configuration present?
         │
   Yes
         ▼
-docker build aist-vpn-sidecar:v2
+docker build aist-vpn-sidecar:v3
 (skipped if image already present)
         │
         ▼
 docker run -d aist-vpn-<execution_id>
-  --cap-add NET_ADMIN
+  --security-opt no-new-privileges --cap-drop ALL
+  --cap-add NET_ADMIN,NET_BIND_SERVICE,CHOWN,SETUID,SETGID,SETPCAP
   --device /dev/net/tun
   --network aist_default   (or -p port:1080 in fallback mode)
   -e AIST_VPN_OVPN_CONTENT=<base64>
@@ -252,9 +253,22 @@ containers are not affected.
 unique `execution_id` → unique container name. Multiple VPN sidecars can run
 concurrently with no naming conflicts.
 
-**NET_ADMIN capability.** The container requires `--cap-add NET_ADMIN` to create
-the TUN interface. This is the minimum necessary for OpenVPN; `privileged: true`
-is not used.
+**Capabilities.** The container drops every capability except NET_ADMIN and
+NET_BIND_SERVICE, which the entrypoint hands to OpenVPN, and CHOWN, SETUID,
+SETGID and SETPCAP, which it needs to start OpenVPN as the unprivileged
+`aistvpn` user; `no-new-privileges` is set and `privileged: true` is not used.
+OpenVPN itself holds only NET_ADMIN and NET_BIND_SERVICE, so a file a profile
+directive makes it write is never one root runs.
+
+**OpenVPN's network limits.** Before starting OpenVPN the entrypoint adds
+iptables rules: sockets owned by `aistvpn` may not reach this container's eth0
+subnet (the platform network), loopback or link-local addresses, except Docker's
+DNS at 127.0.0.11; on eth0 only established traffic and new connections to the
+proxy port 1080 are accepted; the proxy port accepts nothing arriving on a tun
+interface; FORWARD is dropped. When eth0 has a global IPv6 address the same
+rules are applied with ip6tables, and a failure stops the container. The tunnel, tinyproxy, and containers joined with
+`--network container:` are not `aistvpn` sockets and are unaffected. tinyproxy's
+configuration and access log live in `/run/aist-proxy`, which only root writes.
 
 ---
 

@@ -76,8 +76,8 @@ if [ -n "${AIST_VPN_TLS_AUTH_KEY:-}" ]; then
   if ! grep -q "<${_TLS_TAG}>" "$VPN_DIR/client.ovpn"; then
     if [ "$_TLS_TAG" = "tls-auth" ]; then
       # tls-auth requires key-direction to be set.
-      # AIST_VPN_TLS_KEY_DIRECTION is parsed from the .ovpn body by the Python
-      # caller (_extract_key_direction); default is "1" (OpenVPN client convention).
+      # AIST_VPN_TLS_KEY_DIRECTION is read from the .ovpn body by the Python
+      # caller (OvpnProfile.key_direction); default is "1" (OpenVPN client convention).
       _KEY_DIR="${AIST_VPN_TLS_KEY_DIRECTION:-1}"
       # Append key-direction only if not already present in the config body.
       # key-direction must precede the <tls-auth> inline block per OpenVPN spec.
@@ -104,13 +104,69 @@ if [ -n "${AIST_VPN_USERNAME:-}" ]; then
   echo "auth-user-pass $VPN_DIR/auth.txt" >> "$VPN_DIR/client.ovpn"
 fi
 
-# Ensure tun device exists (container has NET_ADMIN via --cap-add NET_ADMIN)
+# AIST always passes --device /dev/net/tun; creating it needs MKNOD, which the container lacks.
 mkdir -p /dev/net
 [ -e /dev/net/tun ] || { mknod /dev/net/tun c 10 200 && chmod 600 /dev/net/tun; }
 
+# The proxy's configuration and access log live where only root writes, so OpenVPN cannot
+# pre-create or keep touching them.
+PROXY_DIR=/run/aist-proxy
+mkdir -p "$PROXY_DIR"
+chmod 755 "$PROXY_DIR"
+
+# OpenVPN's own sockets may reach neither the platform's container network (this container's eth0
+# subnet) nor loopback or link-local addresses, except Docker's DNS resolver; the tunnel and the
+# containers sharing this network namespace are not OpenVPN's sockets and are not affected. From the
+# platform network only the proxy port accepts new connections; from the tunnel the proxy port
+# accepts none, so a tenant's VPN server cannot use the proxy to reach the platform; nothing is
+# routed between the tunnel and the platform network. The same rules apply over IPv6 when eth0 has
+# a global IPv6 address; failing to apply them stops the sidecar.
+_AISTVPN_UID="$(id -u aistvpn)"
+_ETH0_SUBNET="$(ip -4 route show dev eth0 scope link | awk 'NR==1 {print $1}')"
+iptables -A OUTPUT -m owner --uid-owner "$_AISTVPN_UID" -d 127.0.0.11 -j ACCEPT
+for _net in "$_ETH0_SUBNET" 127.0.0.0/8 169.254.0.0/16; do
+  [ -n "$_net" ] && iptables -A OUTPUT -m owner --uid-owner "$_AISTVPN_UID" -d "$_net" -j REJECT
+done
+iptables -A INPUT -i eth0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A INPUT -i eth0 -p tcp --dport 1080 -j ACCEPT
+iptables -A INPUT -i eth0 -j DROP
+iptables -A INPUT -i tun+ -p tcp --dport 1080 -j DROP
+iptables -P FORWARD DROP
+if ip -6 addr show dev eth0 scope global 2>/dev/null | grep -q inet6; then
+  for _net in $(ip -6 route show dev eth0 | awk '$1 ~ /:/ && $1 !~ /^fe80/ {print $1}') ::1/128 fe80::/10; do
+    ip6tables -A OUTPUT -m owner --uid-owner "$_AISTVPN_UID" -d "$_net" -j REJECT
+  done
+  ip6tables -A INPUT -i eth0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  ip6tables -A INPUT -i eth0 -p tcp --dport 1080 -j ACCEPT
+  ip6tables -A INPUT -i eth0 -j DROP
+  ip6tables -A INPUT -i tun+ -p tcp --dport 1080 -j DROP
+  ip6tables -P FORWARD DROP
+fi
+
 echo "[VPN] Starting OpenVPN..."
-openvpn \
+# OpenVPN runs as aistvpn with only NET_ADMIN (tunnel, addresses, routes) and NET_BIND_SERVICE (a
+# profile's local port below 1024); every file a profile directive makes it write is written as
+# aistvpn, never over anything root runs. Options after --config override the profile's:
+# --script-security 1 lets OpenVPN call only its built-in commands, never a profile's script hook
+# (depending on the hook OpenVPN exits, fails the TLS handshake or skips it), and --iproute pins
+# the built-in command to /sbin/ip whatever the profile names.
+# aistvpn reads the profile and credentials and writes its log here; the sticky bit keeps it from
+# replacing root's files.
+chgrp -R aistvpn "$VPN_DIR"
+chmod 1770 "$VPN_DIR"
+chmod 640 "$VPN_DIR"/client.ovpn
+[ -f "$VPN_DIR/auth.txt" ] && chmod 640 "$VPN_DIR/auth.txt"
+# Root reads the log for the pushed DNS servers, so root owns it and aistvpn may only write it.
+install -m 620 -g aistvpn /dev/null "$VPN_DIR/openvpn.log"
+chgrp aistvpn /dev/net/tun && chmod 660 /dev/net/tun
+setpriv --reuid=aistvpn --regid=aistvpn --clear-groups \
+  --inh-caps=-all,+net_admin,+net_bind_service \
+  --ambient-caps=-all,+net_admin,+net_bind_service \
+  --bounding-set=-all,+net_admin,+net_bind_service \
+  openvpn \
   --config "$VPN_DIR/client.ovpn" \
+  --script-security 1 \
+  --iproute /sbin/ip \
   --daemon \
   --log "$VPN_DIR/openvpn.log"
 
@@ -190,11 +246,11 @@ _ALLOWED_IP="${AIST_ALLOWED_IP:-}"
   # leaks no internal hostnames).  The warm-egress idle reaper reads only this
   # file's mtime — never its content — to detect last use.  Ephemeral sidecars
   # simply never have their reaper look at it.
-  echo "LogFile \"/tmp/tinyproxy-access.log\""
+  echo "LogFile \"$PROXY_DIR/access.log\""
   echo "LogLevel Connect"
-} > /tmp/tinyproxy.conf
+} > "$PROXY_DIR/tinyproxy.conf"
 
-tinyproxy -c /tmp/tinyproxy.conf &
+tinyproxy -c "$PROXY_DIR/tinyproxy.conf" &
 
 # tinyproxy binds asynchronously, so "started" is not "listening".  st 0A is LISTEN, 0438 is 1080.
 echo "[VPN] Waiting for the proxy to listen..."

@@ -3,18 +3,29 @@
 from __future__ import annotations
 
 import ipaddress
-import socket
-from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 from urllib.parse import urlsplit
+
+from pipeline.address_policy import (
+    MAX_DNS_ANSWERS,
+    AddressResolver,
+    IPAddress,
+    ResolutionFailure,
+    address_literal,
+    deny_visible_answers,
+    is_special_purpose,
+    normalized_address,
+    resolve_checked,
+    resolve_with_system_dns,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 class DastEndpointPolicyError(ValueError):
     """The configured gateway cannot be contacted through the selected trust boundary."""
-
-
-AddressResolver = Callable[[str, int], Iterable[str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +59,8 @@ class DastEndpointPolicy:
     # commonly front their service on 8443 to avoid binding a privileged port, but each addition
     # here is still a reviewed exception to the SSRF policy, not a general "any port" escape hatch.
     ALLOWED_PORTS: ClassVar[frozenset[int]] = frozenset({HTTPS_PORT, 8443})
-    MAX_DNS_ANSWERS: ClassVar[int] = 32
+    MAX_DNS_ANSWERS: ClassVar[int] = MAX_DNS_ANSWERS
+
     def __init__(
         self,
         *,
@@ -57,7 +69,7 @@ class DastEndpointPolicy:
         resolver: AddressResolver | None = None,
     ):
         self._trusted_vpn = trusted_vpn
-        self._resolver = resolver or self._resolve_with_system_dns
+        self._resolver = resolver or resolve_with_system_dns
         try:
             self._private_networks = tuple(ipaddress.ip_network(value.strip()) for value in allowed_private_networks)
         except (ValueError, AttributeError, TypeError) as exc:
@@ -105,76 +117,31 @@ class DastEndpointPolicy:
 
         An empty result means "not verifiable here", not "no addresses".
         """
-        literal = self._as_address_literal(hostname)
+        literal = address_literal(hostname)
         if literal is not None:
-            self._validate_address(literal)
+            self._validate_address(normalized_address(literal))
             return (literal,)
         if self._trusted_vpn:
-            self._deny_locally_resolvable_special_purpose(hostname, port)
+            # A special-purpose answer is never a DAST gateway; no answer -- the normal case for a
+            # VPN-internal zone -- is left to the attached route.
+            deny_visible_answers(
+                hostname, port, resolver=self._resolver, check=self._reject_special_purpose, refuse=self._refuse,
+            )
             return ()
-        addresses = self._resolve_addresses(hostname, port)
-        for address in addresses:
-            self._validate_address(address)
-        return addresses
+        return resolve_checked(
+            hostname, port, resolver=self._resolver, check=self._validate_address, refuse=self._refuse,
+        )
 
     @staticmethod
-    def _as_address_literal(hostname: str) -> str | None:
-        try:
-            return str(ipaddress.ip_address(hostname))
-        except ValueError:
-            return None
-
-    def _deny_locally_resolvable_special_purpose(self, hostname: str, port: int) -> None:
-        """Refuse a VPN-routed name this process can already see is not a gateway.
-
-        A special-purpose answer is never a DAST gateway. No answer -- the normal case for a
-        VPN-internal zone -- is left to the attached route.
-        """
-        try:
-            raw_addresses = tuple(self._resolver(hostname, port))
-        except (OSError, socket.gaierror):
-            return
-        if len(raw_addresses) > self.MAX_DNS_ANSWERS:
-            # Fail closed: a padded answer set could otherwise push a forbidden address out of view.
-            raise DastEndpointPolicyError(
-                "DAST gateway DNS answer set exceeds the safety limit",
-            )
-        for raw_address in raw_addresses:
-            try:
-                address = self._normalized_address(raw_address)
-            except ValueError:
-                # Each answer is judged on its own, so an unparseable one hides nothing.
-                continue
-            self._reject_special_purpose(address)
+    def _refuse(failure: ResolutionFailure) -> DastEndpointPolicyError:
+        return DastEndpointPolicyError(_DAST_REFUSALS[failure])
 
     @staticmethod
     def reject_redirect(status_code: int) -> None:
         if 300 <= status_code < 400:
             raise DastEndpointPolicyError("DAST gateway redirects are not allowed")
 
-    def _resolve_addresses(self, hostname: str, port: int) -> tuple[str, ...]:
-        try:
-            raw_addresses = tuple(self._resolver(hostname, port))
-        except (OSError, socket.gaierror) as exc:
-            raise DastEndpointPolicyError("DAST gateway hostname could not be resolved safely") from exc
-
-        if not raw_addresses or len(raw_addresses) > self.MAX_DNS_ANSWERS:
-            raise DastEndpointPolicyError(
-                "DAST gateway DNS answer set is empty or exceeds the safety limit",
-            )
-        normalized: list[str] = []
-        for raw_address in raw_addresses:
-            try:
-                address = ipaddress.ip_address(raw_address)
-            except ValueError as exc:
-                raise DastEndpointPolicyError("DAST gateway DNS returned an invalid address") from exc
-            value = str(address)
-            if value not in normalized:
-                normalized.append(value)
-        return tuple(normalized)
-
-    def _validate_address(self, raw_address: str) -> None:
-        address = self._normalized_address(raw_address)
+    def _validate_address(self, address: IPAddress) -> None:
         self._reject_special_purpose(address)
         if address.is_global:
             return
@@ -183,22 +150,16 @@ class DastEndpointPolicy:
         raise DastEndpointPolicyError("DAST gateway private address is not permitted by AIST_DAST_ALLOWED_PRIVATE_NETWORKS")
 
     @staticmethod
-    def _normalized_address(raw_address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-        address = ipaddress.ip_address(raw_address)
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-            return address.ipv4_mapped
-        return address
-
-    @staticmethod
-    def _reject_special_purpose(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
-        if address.is_unspecified or address.is_loopback or address.is_link_local or address.is_multicast or address.is_reserved:
+    def _reject_special_purpose(address: IPAddress) -> None:
+        if is_special_purpose(address):
             raise DastEndpointPolicyError(
                 "DAST gateway resolves to a forbidden local or special-purpose address",
             )
 
-    @staticmethod
-    def _resolve_with_system_dns(hostname: str, port: int) -> tuple[str, ...]:
-        return tuple(
-            item[4][0]
-            for item in socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-        )
+
+_DAST_REFUSALS = {
+    ResolutionFailure.UNRESOLVABLE: "DAST gateway hostname could not be resolved safely",
+    ResolutionFailure.NO_OR_TOO_MANY_ANSWERS: "DAST gateway DNS answer set is empty or exceeds the safety limit",
+    ResolutionFailure.TOO_MANY_ANSWERS: "DAST gateway DNS answer set exceeds the safety limit",
+    ResolutionFailure.INVALID_ANSWER: "DAST gateway DNS returned an invalid address",
+}

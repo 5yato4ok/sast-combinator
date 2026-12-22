@@ -266,9 +266,16 @@ subnet (the platform network), loopback or link-local addresses, except Docker's
 DNS at 127.0.0.11; on eth0 only established traffic and new connections to the
 proxy port 1080 are accepted; the proxy port accepts nothing arriving on a tun
 interface; FORWARD is dropped. When eth0 has a global IPv6 address the same
-rules are applied with ip6tables, and a failure stops the container. The tunnel, tinyproxy, and containers joined with
-`--network container:` are not `aistvpn` sockets and are unaffected. tinyproxy's
-configuration and access log live in `/run/aist-proxy`, which only root writes.
+rules are applied with ip6tables, and a failure stops the container. Containers
+joined with `--network container:` are not `aistvpn` sockets and are unaffected.
+
+**The proxy's network limits.** tinyproxy binds port 1080 as root, then runs as
+`aistproxy` (uid 64118). Sockets owned by `aistproxy` may not open NEW
+connections to the eth0 subnet, loopback or link-local addresses (Docker's DNS
+at 127.0.0.11 excepted; the same over IPv6), so a name the VPN-pushed DNS
+resolves to a platform address is refused, while replies to the allowed worker
+pass. tinyproxy's configuration lives in `/run/aist-proxy`, which only root
+writes; its access log there is writable only by `aistproxy`.
 
 ---
 

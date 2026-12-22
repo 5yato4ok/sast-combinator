@@ -108,24 +108,33 @@ fi
 mkdir -p /dev/net
 [ -e /dev/net/tun ] || { mknod /dev/net/tun c 10 200 && chmod 600 /dev/net/tun; }
 
-# The proxy's configuration and access log live where only root writes, so OpenVPN cannot
-# pre-create or keep touching them.
+# The proxy's configuration lives where only root writes and its access log is writable only by the
+# proxy's own user, so OpenVPN cannot pre-create or keep touching either.
 PROXY_DIR=/run/aist-proxy
 mkdir -p "$PROXY_DIR"
 chmod 755 "$PROXY_DIR"
+: > "$PROXY_DIR/access.log"
+chmod 600 "$PROXY_DIR/access.log"
+chown aistproxy:aistproxy "$PROXY_DIR/access.log"
 
 # OpenVPN's own sockets may reach neither the platform's container network (this container's eth0
 # subnet) nor loopback or link-local addresses, except Docker's DNS resolver; the tunnel and the
 # containers sharing this network namespace are not OpenVPN's sockets and are not affected. From the
 # platform network only the proxy port accepts new connections; from the tunnel the proxy port
 # accepts none, so a tenant's VPN server cannot use the proxy to reach the platform; nothing is
-# routed between the tunnel and the platform network. The same rules apply over IPv6 when eth0 has
-# a global IPv6 address; failing to apply them stops the sidecar.
+# routed between the tunnel and the platform network. The proxy opens no new connection to those
+# networks either, whatever name it was asked for resolves to, while its replies to the worker pass.
+# The same rules apply over IPv6 when eth0 has a global IPv6 address; failing to apply them stops
+# the sidecar.
 _AISTVPN_UID="$(id -u aistvpn)"
+_AISTPROXY_UID="$(id -u aistproxy)"
 _ETH0_SUBNET="$(ip -4 route show dev eth0 scope link | awk 'NR==1 {print $1}')"
 iptables -A OUTPUT -m owner --uid-owner "$_AISTVPN_UID" -d 127.0.0.11 -j ACCEPT
+iptables -A OUTPUT -m owner --uid-owner "$_AISTPROXY_UID" -d 127.0.0.11 -j ACCEPT
 for _net in "$_ETH0_SUBNET" 127.0.0.0/8 169.254.0.0/16; do
-  [ -n "$_net" ] && iptables -A OUTPUT -m owner --uid-owner "$_AISTVPN_UID" -d "$_net" -j REJECT
+  [ -n "$_net" ] || continue
+  iptables -A OUTPUT -m owner --uid-owner "$_AISTVPN_UID" -d "$_net" -j REJECT
+  iptables -A OUTPUT -m owner --uid-owner "$_AISTPROXY_UID" -m conntrack --ctstate NEW -d "$_net" -j REJECT
 done
 iptables -A INPUT -i eth0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 iptables -A INPUT -i eth0 -p tcp --dport 1080 -j ACCEPT
@@ -135,6 +144,7 @@ iptables -P FORWARD DROP
 if ip -6 addr show dev eth0 scope global 2>/dev/null | grep -q inet6; then
   for _net in $(ip -6 route show dev eth0 | awk '$1 ~ /:/ && $1 !~ /^fe80/ {print $1}') ::1/128 fe80::/10; do
     ip6tables -A OUTPUT -m owner --uid-owner "$_AISTVPN_UID" -d "$_net" -j REJECT
+    ip6tables -A OUTPUT -m owner --uid-owner "$_AISTPROXY_UID" -m conntrack --ctstate NEW -d "$_net" -j REJECT
   done
   ip6tables -A INPUT -i eth0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
   ip6tables -A INPUT -i eth0 -p tcp --dport 1080 -j ACCEPT
@@ -235,6 +245,9 @@ _ALLOWED_IP="${AIST_ALLOWED_IP:-}"
 {
   echo "Port 1080"
   echo "Listen ${_LISTEN_IP}"
+  # tinyproxy binds as root, then runs as aistproxy, the user the network limits above apply to.
+  echo "User aistproxy"
+  echo "Group aistproxy"
   echo "Timeout 600"
   echo "Allow 127.0.0.1"
   # One Allow line per IP in the list (split on comma/space).

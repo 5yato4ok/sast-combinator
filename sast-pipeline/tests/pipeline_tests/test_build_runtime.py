@@ -225,8 +225,10 @@ def test_capture_failure_is_visible_and_other_analyzers_still_run(monkeypatch, t
 def test_failed_authenticated_analyzer_does_not_disclose_its_token(monkeypatch, tmp_path, caplog):
     secret = "sentinel-token-must-never-appear-in-outcomes"
     config = tmp_path / "catalog.yaml"
+    (tmp_path / "image").mkdir()
     config.write_text(yaml.safe_dump({"analyzers": [{
         "name": "authenticated_scan", "image": "authenticated-scan", "env": ["SCANNER_TOKEN"],
+        "dockerfile_path": str(tmp_path / "image"),
     }]}))
     monkeypatch.setenv("SCANNER_TOKEN", secret)
     monkeypatch.setattr(docker_utils, "collect_git_metadata", lambda path: {})

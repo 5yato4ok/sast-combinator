@@ -9,8 +9,12 @@ mkdir -p "$OUTPUT_DIR"
 
 echo "[INFO] Launch njsscan"
 cd "$INPUT_DIR"
-njsscan . --sarif -o "$OUTPUT_FILE" || {
-  echo "[WARN] njsscan returned non-zero"
-}
+status=0
+njsscan . --sarif -o "$OUTPUT_FILE" || status=$?
+# 1 means issues were found; anything higher is a scan that did not finish.
+if [ "$status" -gt 1 ]; then
+  echo "[ERROR] njsscan failed with status $status"
+  exit "$status"
+fi
 
 echo "[INFO] njsscan SARIF report → $OUTPUT_FILE"

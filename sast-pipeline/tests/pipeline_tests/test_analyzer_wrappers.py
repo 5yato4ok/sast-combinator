@@ -1,4 +1,4 @@
-"""The analyzer images' own code, run for real: the Horusec wrapper and the ESLint symlink scan.
+"""The analyzer images' own code, run for real: the wrappers' verdict on a scan and the ESLint symlink scan.
 
 The Horusec stand-in reproduces what Horusec leaves behind for one situation the wrapper has to
 handle, so the test exercises the wrapper's own decisions: whether the analyzer succeeded, and
@@ -128,6 +128,28 @@ def _unresolvable_link_patterns(root: Path) -> list[str]:
         capture_output=True, text=True, check=True,
     )
     return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize(("analyzer", "tool", "found_issues", "crashed"), [
+    ("semgrep", "semgrep", 0, 7),
+    ("snyk", "snyk", 1, 2),
+    ("njsscan", "njsscan", 1, 2),
+    ("bearer", "bearer", 0, 1),
+    ("retirejs", "retire", 13, 1),
+])
+def test_an_analyzer_that_did_not_finish_is_not_taken_for_one_that_found_issues(
+        tmp_path, analyzer, tool, found_issues, crashed):
+    """A crash reported as success makes every defect the scan never looked for read as fixed."""
+    def scanned(status):
+        _executable(tmp_path / tool, f"#!/bin/sh\nexit {status}\n")
+        return subprocess.run(
+            ["bash", str(DOCKERFILES / analyzer / "analyze.sh"), str(tmp_path), str(tmp_path)],
+            env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "SNYK_TOKEN": "unused"},
+            capture_output=True, check=False,
+        ).returncode
+
+    assert scanned(found_issues) == 0
+    assert scanned(crashed) == crashed
 
 
 def test_eslint_skips_symlinks_that_resolve_to_nothing_and_only_those(tmp_path):

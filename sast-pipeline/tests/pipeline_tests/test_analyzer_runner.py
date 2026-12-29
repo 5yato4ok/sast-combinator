@@ -26,7 +26,7 @@ def test_run_docker_with_builder_container(monkeypatch):
 
     calls = []
 
-    def fake_run_container(*, image, dockerfile_dir="", pipeline_id=None, volumes_from=None, volumes=None, env=None, args=None):
+    def fake_run_container(*, image, dockerfile_dir="", source_digest="", pipeline_id=None, volumes_from=None, volumes=None, env=None, args=None):
         calls.append({
             "image": image,
             "volumes_from": volumes_from,
@@ -38,7 +38,7 @@ def test_run_docker_with_builder_container(monkeypatch):
     monkeypatch.setattr(ar.docker_utils, "run_pipeline_container", fake_run_container)
     # Define an environment variable required by the analyzer
     monkeypatch.setenv("TOKEN", "secret")
-    ar.run_docker(image="analyzer_img", builder_container="builder-cont", args=["input", "output"], project_path="/proj", output_dir="/out", pipeline_id="pipe1234", env_vars=["TOKEN"])
+    ar.run_docker(image="analyzer_img", builder_container="builder-cont", args=["input", "output"], project_path="/proj", output_dir="/out", pipeline_id="pipe1234", env_vars=["TOKEN"], dockerfile_dir="Dockerfiles/semgrep")
     call = calls[-1]
     assert call["image"] == "analyzer_img"
     # volumes_from should be set when a builder container is provided
@@ -58,7 +58,7 @@ def test_run_docker_without_builder_container(monkeypatch, tmp_path):
 
     calls = []
 
-    def fake_run_container(*, image, dockerfile_dir="", pipeline_id=None, volumes_from=None, volumes=None, env=None, args=None):
+    def fake_run_container(*, image, dockerfile_dir="", source_digest="", pipeline_id=None, volumes_from=None, volumes=None, env=None, args=None):
         calls.append({
             "image": image,
             "volumes_from": volumes_from,
@@ -83,6 +83,7 @@ def test_run_docker_without_builder_container(monkeypatch, tmp_path):
         output_dir=str(output_dir),
         pipeline_id="pipe1234",
         env_vars=["API_KEY"],
+        dockerfile_dir="Dockerfiles/semgrep",
     )
     call = calls[-1]
     assert call["volumes_from"] is None
@@ -512,3 +513,24 @@ def test_an_analyzer_that_left_an_empty_report_produced_no_result(
     warned = [record.getMessage() for record in caplog.records if "produced no result" in record.getMessage()]
     expected_warning = "Analyzer 'eslint_security' produced no result: eslint_security_result.sarif is missing or empty"
     assert warned == ([] if result_exists else [expected_warning])
+
+
+def test_the_outcome_names_the_files_semgrep_gave_up_on(monkeypatch, tmp_path):
+    """Semgrep still exits 0 when it cannot parse a file, or stops one rule on it."""
+    config = tmp_path / "analyzers.yaml"
+    config.write_text(yaml.dump({"analyzers": [
+        {"name": "semgrep", "image": "sast-semgrep", "output_type": "Semgrep JSON Report"}]}), encoding="utf-8")
+
+    def scan(image, builder_container, args, *_args, **_kwargs):
+        (tmp_path / args[2]).write_text(json.dumps({"results": [], "errors": [
+            {"type": "Timeout", "level": "warn", "rule_id": "js.eval", "path": "src/big.js"},
+            {"type": ["PartialParsing", []], "level": "warn", "path": "src/bad.js"},
+            {"type": "SemgrepWarning", "level": "warn", "message": "no path"},
+        ]}), encoding="utf-8")
+
+    monkeypatch.setattr(ar, "run_docker", scan)
+    ar.run_selected_analyzers(str(config), "pipe1234", project_path=str(tmp_path), output_dir=str(tmp_path))
+
+    [outcome] = json.loads((tmp_path / "launch_description.json").read_text())["analyzer_outcomes"]
+    assert outcome["status"] == "success"
+    assert outcome["files_given_up_on"] == ["src/bad.js", "src/big.js"]

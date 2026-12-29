@@ -23,10 +23,9 @@ from contextlib import ExitStack
 from . import config_utils, docker_utils
 from .build_runtime import capture_build
 from .contracts import AnalyzerBuild
-from .run_output import result_produced
+from .run_output import files_given_up_on, result_produced
 
 log = logging.getLogger(__name__)
-AGENT_BRIDGE_TYPE = "agent-bridge"
 
 
 def _message(*, level: str, code: str, text: object) -> dict[str, str]:
@@ -58,6 +57,7 @@ def _build_outcome(*, analyzer: dict, output_dir: str, status: str, messages: li
         "required_result": required_result,
         "result_file": result_file,
         "result_exists": result_exists,
+        "files_given_up_on": files_given_up_on(report.path_in(output_dir), report.scan_type) if result_exists else [],
         "messages": outcome_messages,
         "artifacts": analyzer.get("artifacts") or {},
     }
@@ -120,6 +120,7 @@ def run_docker(
     docker_utils.run_pipeline_container(
         image=image,
         dockerfile_dir=dockerfile_dir,
+        source_digest=docker_utils.build_source_digest([dockerfile_dir]),
         pipeline_id=pipeline_id,
         volumes_from=builder_container or None,
         volumes=volumes,
@@ -193,7 +194,7 @@ def run_selected_analyzers(
 
         # Agent analyzers run on the host orchestrator because their bridge
         # socket is not available inside the builder container.
-        if analyzer_type == AGENT_BRIDGE_TYPE:
+        if analyzer_type == config_utils.AGENT_BRIDGE_TYPE:
             log.info(
                 "Skipping agent-bridge analyzer '%s' inside builder; "
                 "the host orchestrator runs it via the bridge.",

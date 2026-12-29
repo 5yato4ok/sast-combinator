@@ -53,6 +53,21 @@ def write_json_atomically(output_dir: Path, filename: str, payload: dict[str, An
             temporary_path.unlink(missing_ok=True)
 
 
+def files_given_up_on(result_path: str | Path, scan_type: str) -> list[str]:
+    """The files a finished analyzer says it did not fully analyse; none when it does not say so in a form read here.
+
+    Its silence about such a file is not an answer. Semgrep names the rules that timed out on a file, but not those it
+    then skipped there, so any error about a file counts for the whole of it.
+    """
+    if scan_type != "Semgrep JSON Report":
+        return []
+    try:
+        errors = json.loads(Path(result_path).read_text(encoding="utf-8")).get("errors") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return sorted({str(error["path"]) for error in errors if error.get("path")})
+
+
 def result_produced(result_path: str | Path) -> bool:
     """Whether an analyzer left a result at ``result_path``; an empty file is no result."""
     path = Path(result_path)

@@ -502,6 +502,7 @@ def run_pipeline_container(
     dockerfile_dir: str,
     pipeline_id: str,
     build_context: Optional[str] = None,
+    source_digest: Optional[str] = None,
     volumes: Optional[Dict[str, str]] = None,
     env: Optional[Dict[str, str]] = None,
     args: Optional[Iterable[str]] = None,
@@ -520,7 +521,7 @@ def run_pipeline_container(
     build args (not "build if absent") and mounts the Docker socket, which is not step data and
     lives outside the shared root. It uses `run_container` directly and says so at that call.
     """
-    ensure_image(image, dockerfile_dir, build_context=build_context)
+    ensure_image(image, dockerfile_dir, build_context=build_context, source_digest=source_digest)
     for host_path in (volumes or {}):
         _require_shared_path(host_path)
     resource_options = {"resources": resources} if resources else {}

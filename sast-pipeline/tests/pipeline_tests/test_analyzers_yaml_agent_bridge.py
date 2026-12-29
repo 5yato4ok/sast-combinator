@@ -55,10 +55,10 @@ def test_upload_reads_each_agent_report_with_its_dedicated_scan_type():
     reports = {report.analyzer_name: report for report in AnalyzersConfigHelper(str(CONFIG_PATH)).get_analyzer_reports()}
 
     assert reports["claude-diff-security"] == AnalyzerReport(
-        "claude-diff-security", "claude-diff-security_result.json", "Claude Diff Security",
+        "claude-diff-security", "claude-diff-security_result.json", "Claude Diff Security", by_agent=True, model="opus",
     )
     assert reports["claude-full-security"] == AnalyzerReport(
-        "claude-full-security", "claude-full-security_result.json", "Claude Full Security",
+        "claude-full-security", "claude-full-security_result.json", "Claude Full Security", by_agent=True, model="opus",
     )
 
 

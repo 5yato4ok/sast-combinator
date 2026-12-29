@@ -20,9 +20,17 @@ class DastContractCompatibilityError(ValueError):
 
 
 class DastContractSnapshot:
+
+    """
+    What the connector and AIST's re-test client need from the provider's contract.
+
+    The provider may offer more; a named path, field or error code it no longer offers is a breaking change.
+    """
+
     PATH_OPERATIONS: ClassVar[dict[str, tuple[str, str, str]]] = {
         "/integrations/v2/ping": ("get", "200", "V2PingResponseSchema"),
         "/integrations/v2/targets": ("get", "200", "V2TargetsResponseSchema"),
+        "/integrations/v2/retests/preview": ("post", "200", "V2RetestPreviewSchema"),
         "/integrations/v2/runs": ("post", "202", "V2RunAcceptedSchema"),
         "/integrations/v2/runs/{run_id}": ("get", "200", "V2RunStatusSchema"),
         "/integrations/v2/runs/{run_id}/logs": ("get", "200", "V2LogsResponseSchema"),
@@ -77,7 +85,29 @@ class DastContractSnapshot:
             },
         ),
         "V2ErrorSchema": frozenset({"code", "message", "retryable", "correlation_id"}),
+        "V2RunRequestSchema": frozenset(
+            {
+                "contract_version",
+                "idempotency_key",
+                "correlation_id",
+                "target_id",
+                "capability_revision",
+                "trigger",
+                "parameters",
+                "retest",
+            },
+        ),
+        "V2RetestSchema": frozenset({"findings", "tier", "stand"}),
+        "V2RetestSubjectSchema": frozenset({"source_run", "finding_id", "address", "finding", "note"}),
+        "V2RetestPreviewRequestSchema": frozenset({"target_id", "parameters", "retest"}),
+        "V2RetestPreviewSchema": frozenset({"tier", "stand", "env_rules", "refusal", "findings"}),
+        "V2PreviewedFindingSchema": frozenset({"finding_id", "title", "address", "refusal", "places"}),
+        "V2RetestPlaceSchema": frozenset({"tier", "stand", "address"}),
     }
+    #: The bodies AIST sends: a field the provider starts to require and AIST does not send refuses every request.
+    REQUEST_SCHEMAS: ClassVar[frozenset[str]] = frozenset(
+        {"V2RunRequestSchema", "V2RetestPreviewRequestSchema", "V2RetestSchema", "V2RetestSubjectSchema"},
+    )
     REQUIRED_ERROR_CODES: ClassVar[frozenset[str]] = frozenset(
         {
             "INVALID_REQUEST",
@@ -120,8 +150,8 @@ class DastContractSnapshot:
             message = "DAST contract must be exactly version 2.0"
             raise DastContractCompatibilityError(message)
         paths = snapshot.get("paths")
-        if not isinstance(paths, dict) or set(paths) != set(cls.PATH_OPERATIONS):
-            message = "DAST v2 path set does not match the supported contract"
+        if not isinstance(paths, dict) or not set(cls.PATH_OPERATIONS) <= set(paths):
+            message = "DAST v2 path set lacks a path AIST calls"
             raise DastContractCompatibilityError(message)
         for path, (method, success_status, schema_name) in cls.PATH_OPERATIONS.items():
             cls._validate_operation(paths[path], path, method, success_status, schema_name)
@@ -129,28 +159,17 @@ class DastContractSnapshot:
         schemas = snapshot.get("components", {}).get("schemas", {})
         for schema_name, expected_fields in cls.SCHEMA_FIELDS.items():
             actual_fields = set(schemas.get(schema_name, {}).get("properties", {}))
-            if actual_fields != expected_fields:
+            if not expected_fields <= actual_fields:
                 message = f"DAST schema {schema_name} fields changed"
                 raise DastContractCompatibilityError(message)
+            demanded = set(schemas[schema_name].get("required", []))
+            if schema_name in cls.REQUEST_SCHEMAS and not demanded <= expected_fields:
+                message = f"DAST request {schema_name} requires a field AIST does not send"
+                raise DastContractCompatibilityError(message)
 
-        request_schema = schemas.get("V2RunRequestSchema", {})
-        request_fields = set(request_schema.get("properties", {}))
-        expected_request_fields = {
-            "contract_version",
-            "idempotency_key",
-            "correlation_id",
-            "target_id",
-            "capability_revision",
-            "trigger",
-            "parameters",
-        }
-        if request_fields != expected_request_fields:
-            message = "DAST start request fields changed"
-            raise DastContractCompatibilityError(message)
-        trigger_types = {
-            variant.get("properties", {}).get("type", {}).get("const")
-            for variant in request_schema.get("properties", {}).get("trigger", {}).get("oneOf", [])
-        }
+        trigger_types = set(
+            schemas.get("V2TriggerSchema", {}).get("properties", {}).get("type", {}).get("enum", []),
+        )
         if not {"GIT_BRANCH", "GIT_HASH"}.issubset(trigger_types):
             message = "DAST no longer supports the AIST trigger types"
             raise DastContractCompatibilityError(message)
@@ -172,7 +191,7 @@ class DastContractSnapshot:
             raise DastContractCompatibilityError(message)
         terminal_statuses = set(
             schemas.get("V2TerminalResultSchema", {})
-            .get("properties", {}).get("status", {}).get("enum", [])
+            .get("properties", {}).get("status", {}).get("enum", []),
         )
         if terminal_statuses != {state.value for state in DastRunState if state.terminal}:
             message = "DAST terminal status set changed"
@@ -194,7 +213,7 @@ class DastContractSnapshot:
         responses = operation.get("responses", {})
         cls._require_schema_ref(responses.get(success_status), schema_name, f"{method.upper()} {path} success")
         for status, response in responses.items():
-            if status != success_status:
+            if status[0] in "45":
                 cls._require_schema_ref(response, "V2ErrorSchema", f"{method.upper()} {path} error {status}")
 
     @staticmethod

@@ -10,10 +10,7 @@ mkdir -p "$OUTPUT_DIR"
 echo "[INFO] Running Semgrep Code analysis..."
 cd "$INPUT_DIR"
 
-if semgrep scan --json --json-output="$OUTPUT_FILE"; then
-    echo "[INFO] Semgrep completed with no critical issues."
-else
-    echo "[ERROR] Semgrep found issues or exited with non-zero status."
-fi
+# Findings alone exit 0, so any other status is a scan that did not finish.
+semgrep scan --json --json-output="$OUTPUT_FILE"
 
 echo "[INFO] Semgrep analysis complete. Results saved to: $OUTPUT_FILE"

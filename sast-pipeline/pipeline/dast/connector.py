@@ -44,9 +44,11 @@ from pipeline.run_output import write_json_atomically
 
 
 class DastGatewayError(RuntimeError):
-    def __init__(self, error: DastErrorEnvelope, *, status_code: int):
+    def __init__(self, error: DastErrorEnvelope, *, status_code: int, retryable: bool):
         self.error = error
         self.status_code = status_code
+        #: The provider judged this request and would answer the same again; its own fault (5xx) is no judgement.
+        self.is_refusal = not retryable and status_code < 500
         super().__init__(f"DAST gateway rejected the request: {error.code}")
 
 
@@ -265,7 +267,7 @@ class DastGatewayClient:
             retryable = error.retryable or response.status_code in self.RETRYABLE_STATUS_CODES
             if retryable and clock.wait(cause=f"{error.code} (HTTP {response.status_code})"):
                 continue
-            raise DastGatewayError(error, status_code=response.status_code)
+            raise DastGatewayError(error, status_code=response.status_code, retryable=retryable)
 
     @staticmethod
     def _read_bounded_json(response: httpx.Response, *, limit: int) -> Any:
@@ -331,7 +333,13 @@ class DastConnector:
                 reason_code=reason_code,
             )
         if recovery.run_id is None:
-            accepted = self._gateway.start(connector_input.command)
+            try:
+                accepted = self._gateway.start(connector_input.command)
+            except DastGatewayError as exc:
+                if not exc.is_refusal:
+                    raise
+                self._report_refusal(recovery, exc.error)
+                return None
             recovery = recovery.for_run(accepted.run_id)
             self._write_recovery(recovery)
 
@@ -358,6 +366,17 @@ class DastConnector:
                 reason_code="CANCEL_REQUESTED",
             )
             return None
+
+    def _report_refusal(self, recovery: DastRecoveryState, error: DastErrorEnvelope) -> None:
+        message = error.message.replace("\r", "\\r").replace("\n", "\\n")
+        print(f"[ERROR] DAST refused to start the run ({error.code}): {message}", flush=True)
+        self._write_recovery(recovery)
+        self._write_outcome(
+            DastConnectorOutcomeState.REFUSED,
+            recovery,
+            reason_code=error.code,
+            refusal=error.message,
+        )
 
     def _stop_unless_already_terminal(
         self,
@@ -461,6 +480,7 @@ class DastConnector:
         recovery: DastRecoveryState,
         *,
         reason_code: str | None = None,
+        refusal: str | None = None,
     ) -> None:
         write_json_atomically(
             self._output_dir,
@@ -474,7 +494,9 @@ class DastConnector:
         write_json_atomically(
             self._output_dir,
             "outcome.json",
-            DastConnectorOutcome(state=state, recovery=recovery, reason_code=reason_code).to_wire(),
+            DastConnectorOutcome(
+                state=state, recovery=recovery, reason_code=reason_code, refusal=refusal,
+            ).to_wire(),
         )
 
 

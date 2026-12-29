@@ -12,10 +12,12 @@ fi
 
 echo "[INFO] Running Snyk Code analysis..."
 cd "$INPUT_DIR"
-if snyk code test --sarif --project-name=. > "$OUTPUT_FILE"; then
-    echo "[INFO] Snyk completed with no critical issues."
-else
-    echo "[ERROR] Snyk found issues or exited with non-zero status (possibly 2)."
+status=0
+snyk code test --sarif --project-name=. > "$OUTPUT_FILE" || status=$?
+# 1 means issues were found; anything higher is a scan that did not finish.
+if (( status > 1 )); then
+    echo "[ERROR] Snyk failed with status $status."
+    exit "$status"
 fi
 
 echo "[INFO] Snyk analysis complete. Results saved to: $OUTPUT_FILE"

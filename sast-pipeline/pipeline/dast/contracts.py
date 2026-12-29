@@ -60,6 +60,7 @@ class DastRunState(StrEnum):
 class DastConnectorOutcomeState(StrEnum):
     TERMINAL = "terminal"
     CANCELLED_BEFORE_START = "cancelled_before_start"
+    REFUSED = "refused"
     STOP_PENDING = "stop_pending"
     UNREACHABLE = "unreachable"
 
@@ -78,6 +79,10 @@ def _mapping(payload: object, name: str) -> dict[str, Any]:
 def _exact_fields(payload: dict[str, Any], expected: set[str], name: str) -> None:
     if set(payload) != expected:
         raise DastContractError(f"{name} fields do not match the v2 contract")
+
+
+#: How much of the provider's own text about an error is kept.
+ERROR_MESSAGE_CHARS = 1024
 
 
 def _required_string(value: object, name: str, *, max_length: int = 128) -> str:
@@ -154,6 +159,73 @@ class DastTrigger:
         return {"repository_key": self.repository_key, "type": self.type.value, "ref": self.ref}
 
 
+def _text(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise DastContractError(f"{name} must be a string")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class DastRetestSubject:
+    """One finding a run is asked to re-test, and where."""
+
+    # The `unique_id_from_tool` the provider exported the finding under; its answer carries it back.
+    finding_id: str
+    # Blank re-tests it where it was found.
+    address: str = ""
+    source_run: str = ""
+    note: str = ""
+    # The finding's text, for a provider that no longer holds it.
+    finding: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_wire(cls, payload: object) -> DastRetestSubject:
+        data = _mapping(payload, "retest finding")
+        _exact_fields(data, {"finding_id", "address", "source_run", "note", "finding"}, "retest finding")
+        return cls(
+            finding_id=_required_string(data["finding_id"], "retest finding_id", max_length=500),
+            finding=deepcopy(_mapping(data["finding"], "retest finding text")),
+            **{name: _text(data[name], f"retest {name}") for name in ("address", "source_run", "note")},
+        )
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "finding_id": self.finding_id,
+            "address": self.address,
+            "source_run": self.source_run,
+            "note": self.note,
+            "finding": deepcopy(self.finding),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DastRetest:
+    """The findings a run re-tests instead of looking for new ones; blank `tier` leaves the choice to the provider."""
+
+    findings: tuple[DastRetestSubject, ...]
+    tier: str = ""
+    stand: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.findings:
+            raise DastContractError("retest names no findings")
+
+    @classmethod
+    def from_wire(cls, payload: object) -> DastRetest:
+        data = _mapping(payload, "retest")
+        _exact_fields(data, {"findings", "tier", "stand"}, "retest")
+        if not isinstance(data["findings"], list):
+            raise DastContractError("retest.findings must be a list")
+        return cls(
+            findings=tuple(DastRetestSubject.from_wire(item) for item in data["findings"]),
+            tier=_text(data["tier"], "retest.tier"),
+            stand=_text(data["stand"], "retest.stand"),
+        )
+
+    def to_wire(self) -> dict[str, Any]:
+        return {"findings": [item.to_wire() for item in self.findings], "tier": self.tier, "stand": self.stand}
+
+
 @dataclass(frozen=True, slots=True)
 class DastStartCommand:
     idempotency_key: str
@@ -163,6 +235,7 @@ class DastStartCommand:
     # None for a target whose scenario declares no repository-trigger requirement.
     trigger: DastTrigger | None
     parameters: dict[str, Any] | None = None
+    retest: DastRetest | None = None
     contract_version: str = CONTRACT_VERSION
 
     def __post_init__(self) -> None:
@@ -192,7 +265,7 @@ class DastStartCommand:
             "trigger",
             "parameters",
         }
-        if set(data) != expected and set(data) != expected - {"parameters"}:
+        if set(data) - {"retest"} not in (expected, expected - {"parameters"}):
             raise DastContractError("start request fields do not match the v2 contract")
         return cls(
             contract_version=_contract_version(data["contract_version"]),
@@ -202,6 +275,7 @@ class DastStartCommand:
             capability_revision=_required_string(data["capability_revision"], "capability_revision"),
             trigger=DastTrigger.from_wire(data["trigger"]) if data.get("trigger") is not None else None,
             parameters=_mapping(data["parameters"], "parameters") if data.get("parameters") is not None else None,
+            retest=DastRetest.from_wire(data["retest"]) if data.get("retest") is not None else None,
         )
 
     def to_wire(self) -> dict[str, Any]:
@@ -213,6 +287,8 @@ class DastStartCommand:
             "capability_revision": self.capability_revision,
             "trigger": self.trigger.to_wire() if self.trigger is not None else None,
             "parameters": deepcopy(self.parameters),
+            # Named only by a re-test, so a provider that predates it still accepts every other launch.
+            **({"retest": self.retest.to_wire()} if self.retest is not None else {}),
         }
 
 
@@ -341,11 +417,17 @@ class DastConnectorOutcome:
     state: DastConnectorOutcomeState
     recovery: DastRecoveryState
     reason_code: str | None = None
+    #: What the provider said when it refused to start; every other outcome carries its reason as a code alone.
+    refusal: str | None = None
     contract_version: str = CONTRACT_VERSION
 
     def __post_init__(self) -> None:
         _contract_version(self.contract_version)
         object.__setattr__(self, "state", DastConnectorOutcomeState(self.state))
+        if (self.refusal is not None) != (self.state is DastConnectorOutcomeState.REFUSED):
+            raise DastContractError("a connector outcome carries a refusal exactly when it is one")
+        if self.refusal is not None:
+            _required_string(self.refusal, "connector outcome refusal", max_length=ERROR_MESSAGE_CHARS)
         if self.state is DastConnectorOutcomeState.TERMINAL and self.recovery.run_id is None:
             raise DastContractError("terminal connector outcome requires a provider run")
         if self.reason_code is not None:
@@ -354,7 +436,7 @@ class DastConnectorOutcome:
     @classmethod
     def from_wire(cls, payload: object) -> DastConnectorOutcome:
         data = _mapping(payload, "connector outcome")
-        _exact_fields(data, {"contract_version", "state", "recovery", "reason_code"}, "connector outcome")
+        _exact_fields(data, {"contract_version", "state", "recovery", "reason_code", "refusal"}, "connector outcome")
         try:
             state = DastConnectorOutcomeState(data["state"])
         except (TypeError, ValueError) as exc:
@@ -368,6 +450,7 @@ class DastConnectorOutcome:
                 if data["reason_code"] is None
                 else _required_string(data["reason_code"], "connector outcome reason_code")
             ),
+            refusal=data["refusal"],
         )
 
     @classmethod
@@ -380,6 +463,7 @@ class DastConnectorOutcome:
             "state": self.state.value,
             "recovery": self.recovery.to_wire(),
             "reason_code": self.reason_code,
+            "refusal": self.refusal,
         }
 
 
@@ -604,13 +688,17 @@ class DastErrorEnvelope:
     @classmethod
     def from_wire(cls, payload: object) -> DastErrorEnvelope:
         data = _mapping(payload, "error response")
-        _exact_fields(data, {"code", "message", "retryable", "correlation_id"}, "error response")
+        # A detail added to an error must not cost its reader the refusal itself, so only these are required.
+        if not {"code", "message", "retryable", "correlation_id"} <= set(data):
+            raise DastContractError("error response fields do not match the v2 contract")
         correlation_id = data["correlation_id"]
         if correlation_id is not None:
             correlation_id = _required_string(correlation_id, "error correlation_id")
+        # The provider does not bound its reason, and a long one must not hide that it refused.
+        message = data["message"][:ERROR_MESSAGE_CHARS] if isinstance(data["message"], str) else data["message"]
         return cls(
             code=_required_string(data["code"], "error code"),
-            message=_required_string(data["message"], "error message", max_length=1024),
+            message=_required_string(message, "error message", max_length=ERROR_MESSAGE_CHARS),
             retryable=_required_bool(data["retryable"], "retryable"),
             correlation_id=correlation_id,
         )

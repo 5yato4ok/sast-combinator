@@ -21,12 +21,11 @@ from typing import Mapping, Sequence
 import yaml
 
 from .bridge_client import BridgeClient, format_extra_args, prepare_bridge_output_dir
-from .config_utils import AnalyzerReport
+from .config_utils import AGENT_BRIDGE_TYPE, AnalyzerReport
 from .run_output import result_produced
 
 log = logging.getLogger(__name__)
 
-AGENT_BRIDGE_TYPE = "agent-bridge"
 _RUNTIME_FILENAME_SUFFIX = "_runtime.json"
 
 

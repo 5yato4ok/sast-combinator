@@ -95,12 +95,13 @@ def _result(**overrides):
     return payload
 
 
-def _outcome(state, recovery, *, reason_code=None):
+def _outcome(state, recovery, *, reason_code=None, refusal=None):
     return {
         "contract_version": "2.0",
         "state": state,
         "recovery": recovery.to_wire(),
         "reason_code": reason_code,
+        "refusal": refusal,
     }
 
 
@@ -452,6 +453,8 @@ def test_start_preserves_typed_gateway_errors_and_only_retries_retryable_failure
                 "message": "request rejected",
                 "retryable": retryable,
                 "correlation_id": "pipeline-123",
+                "field": "",
+                "allowed": [],
             },
         )
 
@@ -467,6 +470,63 @@ def test_start_preserves_typed_gateway_errors_and_only_retries_retryable_failure
         assert len(attempts) > 1
         assert sum(clock.sleeps) == pytest.approx(HANDSHAKE.window_seconds)
         assert sum(clock.sleeps) < IN_FLIGHT.window_seconds
+
+
+def _refusing(status_code, *, code, message, retryable=False):
+    return lambda _request: _response(status_code, {
+        "code": code, "message": message, "retryable": retryable, "correlation_id": "pipeline-123",
+        "field": "", "allowed": [],
+    })
+
+
+def test_a_refused_start_is_an_outcome_that_carries_the_providers_reason(tmp_path, capsys):
+    connector_input = _connector_input()
+    gateway = _gateway(_refusing(400, code="INVALID_REQUEST", message="name the address\nto re-test it at"))
+
+    result = DastConnector(gateway=gateway, output_dir=tmp_path).run(connector_input)
+
+    assert result is None
+    assert json.loads((tmp_path / "outcome.json").read_text(encoding="utf-8")) == _outcome(
+        "refused", connector_input.recovery, reason_code="INVALID_REQUEST",
+        refusal="name the address\nto re-test it at",
+    )
+    assert "name the address\\nto re-test it at" in capsys.readouterr().out
+
+
+def test_a_refusal_too_long_to_keep_whole_still_ends_the_launch(tmp_path):
+    connector_input = _connector_input()
+    gateway = _gateway(_refusing(400, code="INVALID_REQUEST", message="finding 1: no such host; " * 200))
+
+    DastConnector(gateway=gateway, output_dir=tmp_path).run(connector_input)
+
+    outcome = json.loads((tmp_path / "outcome.json").read_text(encoding="utf-8"))
+    assert outcome["state"] == "refused"
+    assert len(outcome["refusal"]) == 1024
+
+
+def test_a_start_names_the_findings_to_re_test_and_an_ordinary_one_has_no_such_field():
+    ordinary = _command().to_wire()
+    assert "retest" not in ordinary
+
+    asked = {
+        "findings": [{
+            "finding_id": "dast-1", "address": "https://api.example.test", "source_run": "run-1",
+            "note": "Fixed in 2.4", "finding": {"title": "Cross-tenant object access"},
+        }],
+        "tier": "prod", "stand": "",
+    }
+    assert DastStartCommand.from_wire({**ordinary, "retest": asked}).to_wire()["retest"] == asked
+
+
+@pytest.mark.parametrize(("status_code", "retryable"), [(409, True), (500, False)])
+def test_a_start_the_provider_could_not_judge_is_left_to_another_attempt(tmp_path, status_code, retryable):
+    gateway = _gateway(
+        _refusing(status_code, code="CAPACITY_BUSY", message="busy", retryable=retryable), clock=_Clock())
+
+    with pytest.raises(DastGatewayError):
+        DastConnector(gateway=gateway, output_dir=tmp_path).run(_connector_input())
+
+    assert not (tmp_path / "outcome.json").exists()
 
 
 def test_connector_rejects_invalid_terminal_payload_before_writing_result(tmp_path):

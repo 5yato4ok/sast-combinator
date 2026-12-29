@@ -492,6 +492,34 @@ def test_ensure_image_rebuilds_an_image_that_records_no_sources(monkeypatch, tmp
     assert len(captured) == 1
 
 
+def test_an_analyzer_whose_script_changed_runs_from_a_rebuilt_image(monkeypatch, tmp_path):
+    import pipeline.analyzer_runner as runner
+    import pipeline.docker_utils as du
+
+    script = tmp_path / "analyze.sh"
+    labels, builds = {}, []
+
+    def build(**kwargs):
+        builds.append(kwargs["image_name"])
+        labels.update(kwargs["labels"])
+
+    monkeypatch.setattr(du, "image_exists", lambda name: True)
+    monkeypatch.setattr(du, "image_label", lambda image, label: labels.get(label))
+    monkeypatch.setattr(du, "build_image", build)
+    monkeypatch.setattr(du, "run_container", lambda **kwargs: None)
+
+    def scan():
+        runner.run_docker("sast-semgrep", "builder", [], "/p", "/o", "pipe1234", dockerfile_dir=str(tmp_path))
+
+    script.write_text("semgrep || true", encoding="utf-8")
+    scan()
+    scan()
+    assert len(builds) == 1
+    script.write_text("semgrep || exit 1", encoding="utf-8")
+    scan()
+    assert len(builds) == 2
+
+
 def test_build_source_digest_follows_every_file_the_dockerfile_copies(monkeypatch, tmp_path):
     """A directory is digested whole, because that is what a COPY of it takes."""
     import pipeline.docker_utils as du

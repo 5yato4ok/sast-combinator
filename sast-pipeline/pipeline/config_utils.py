@@ -14,6 +14,8 @@ from .run_output import result_produced
 log = logging.getLogger(__name__)
 
 GENERIC_XML_SCAN_TYPE = "Generic XML Import"
+#: The ``type`` of an analyzer whose report an agent session writes.
+AGENT_BRIDGE_TYPE = "agent-bridge"
 
 
 class TimeClass(str, Enum):
@@ -52,11 +54,15 @@ class AnalyzerSelection:
 
 @dataclass(frozen=True)
 class AnalyzerReport:
-    """Where one configured analyzer writes its result, and which importer scan type reads it."""
+    """Where one configured analyzer writes its result, which importer scan type reads it, and what produces it."""
 
     analyzer_name: str
     result_file: str
     scan_type: str
+    #: Whether an agent session produces it rather than an analyzer container.
+    by_agent: bool = False
+    #: The model that session runs on; blank for the bridge's default.
+    model: str = ""
 
     @classmethod
     def of(cls, analyzer: dict) -> "AnalyzerReport":
@@ -65,6 +71,8 @@ class AnalyzerReport:
             analyzer_name=analyzer.get("name") or "unknown",
             result_file=AnalyzersConfigHelper.get_analyzer_result_file_name(analyzer),
             scan_type=GENERIC_XML_SCAN_TYPE if output_type.lower() in {"xml", "generic-xml"} else output_type,
+            by_agent=str(analyzer.get("type", "")).lower() == AGENT_BRIDGE_TYPE,
+            model=str(analyzer.get("model") or ""),
         )
 
     def path_in(self, output_dir: str | Path) -> Path:

@@ -15,9 +15,9 @@ FROM runtime AS test
 
 USER root
 
-# The analyzer wrapper tests run the wrappers' own tools: jq reads Horusec's report, and node
-# runs the ESLint image's symlink scan.
-RUN apt-get update && apt-get install -y --no-install-recommends jq nodejs && rm -rf /var/lib/apt/lists/*
+# The tools the scripts under test run themselves: jq reads Horusec's report, node runs the ESLint
+# image's symlink scan, and git checks out an imported project.
+RUN apt-get update && apt-get install -y --no-install-recommends git jq nodejs && rm -rf /var/lib/apt/lists/*
 
 # httpx is needed by bridge_client, which several of the copied tests import.
 RUN pip install --no-cache-dir pytest==8.4.2 pyyaml==6.0.3 httpx==0.28.1
@@ -30,6 +30,7 @@ COPY pipeline/ /app/pipeline/
 COPY contracts/ /app/contracts/
 COPY Dockerfiles/dast_connector/Dockerfile /app/Dockerfiles/dast_connector/Dockerfile
 COPY run_pipeline.py /app/run_pipeline.py
+COPY input_projects/ /app/input_projects/
 COPY tests/ /app/tests/
 
 USER 1001:1001

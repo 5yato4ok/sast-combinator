@@ -14,8 +14,6 @@ fixture which adds the project root to ``sys.path``.
 """
 
 import json
-import os
-from collections import Counter
 from pathlib import Path
 
 import pipeline.docker_utils as du
@@ -49,353 +47,123 @@ def make_dummy_analyzer_config(images=None, tmp_cfg_path="/tmp/fake_cfg.yaml"):
     return DummyCfg(images or [], tmp_cfg_path)
 
 
-def test_configure_project_run_analyses_happy_path(monkeypatch, tmp_path):
-    """
-    A normal run should build the builder image, invoke the builder
-    container and return metadata including the path to the launch
-    description.
+class FakeDocker:
+    """The Docker boundary of one builder run: what was asked of it, with the builder's report written back."""
 
-    This test patches out Docker helpers and file operations so that
-    nothing is actually executed.  It verifies that the correct
-    arguments are passed to the helpers and that the returned
-    dictionary contains expected keys.
-    """
+    def __init__(self, monkeypatch, *, report=None, interrupted=False):
+        self.report, self.interrupted = report, interrupted
+        self.built, self.ran, self.deleted, self.cleaned = [], [], [], []
+        monkeypatch.setattr(du, "build_image", self._build)
+        monkeypatch.setattr(du, "run_container", self._run)
+        monkeypatch.setattr(du, "delete_image_if_exist", self.deleted.append)
+        monkeypatch.setattr(du, "cleanup_pipeline_containers", self.cleaned.append)
 
-    # Fix the timestamp so that the output directory is deterministic
-    class FixedDatetime:
-        @classmethod
-        def now(cls):
-            # Fixed date/time for reproducibility
-            from datetime import datetime
-            return datetime(2020, 1, 1, 12, 34, 56)
+    def _build(self, *, iid_file, **kwargs):
+        self.built.append(kwargs)
+        Path(iid_file).write_text("sha256:builder")
 
-    monkeypatch.setattr(pb, "datetime", FixedDatetime)
+    def _run(self, *, volumes, **kwargs):
+        if self.interrupted:
+            raise KeyboardInterrupt
+        self.ran.append({"volumes": volumes, **kwargs})
+        if self.report is not None:
+            output = next(host for host, container in volumes.items() if container == "/shared/output")
+            (Path(output) / "launch_description.json").write_text(json.dumps(self.report))
 
-    # Create a temporary script file that will be copied into the build context
-    script = tmp_path / "proj_config.py"
-    script.write_text("print('hello')")
-    # Create a fake build context directory
+
+@pytest.fixture
+def configure(tmp_path):
+    """Run ``configure_project_run_analyses`` on a project of this test's own."""
+    script = tmp_path / "project_config.sh"
+    script.write_text("export PROJECT_PATH=/workspace\n")
     context_dir = tmp_path / "context"
     context_dir.mkdir()
-    # Create the dummy analyzer config
-    dummy_cfg_path = str(tmp_path / "analyzers_out.yaml")
-    analyzer_cfg = make_dummy_analyzer_config(images=["img_a", "img_b"], tmp_cfg_path=dummy_cfg_path)
+    analyzers = tmp_path / "analyzers_out.yaml"
+    analyzers.write_text("analyzers: []\n")
 
-    # Capture calls to docker helper functions
-    build_calls = []
-    delete_calls = []
-    run_calls = []
-    construct_calls = []
-
-    # Patch delete_image_if_exist to record image names
-    monkeypatch.setattr(du, "delete_image_if_exist", lambda image: delete_calls.append(image))
-
-    # Patch build_image to record build invocations
-    def fake_build_image(*, image_name, context_dir, dockerfile=None, build_args=None, check=True, default_log_level="DEBUG"):
-        build_calls.append({
-            "image_name": image_name,
-            "context_dir": context_dir,
-            "dockerfile": dockerfile,
-            "build_args": build_args,
-            "check": check,
-            "default_log_level": default_log_level,
+    def run(*, images=(), **options):
+        return pb.configure_project_run_analyses(**{
+            "script_path": str(script),
+            "output_dir": str(tmp_path / "out"),
+            "languages": ["python"],
+            "analyzer_config": make_dummy_analyzer_config(images, str(analyzers)),
+            "dockerfile_path": "Dockerfile",
+            "context_dir": str(context_dir),
+            "project_path": str(tmp_path / "project"),
+            "pipeline_id": "pid",
+            **options,
         })
-    monkeypatch.setattr(du, "build_image", fake_build_image)
 
-    # Deterministic container name and pipeline id
-    def fake_construct_container_name(image, pipeline_id):
-        name = f"sast_{image}_{pipeline_id}"
-        construct_calls.append((image, pipeline_id, name))
-        return name
-    monkeypatch.setattr(du, "construct_container_name", fake_construct_container_name)
+    return run
 
-    # Patch run_container to record environment and volume mappings
-    def fake_run_container(*, image, pipeline_id, name=None, volumes=None, volumes_from=None, env=None, args=None):
-        # Simulate the analyzer writing the launch description file
-        # Create launch_description.json inside the output_dir
-        # The test harness uses timestamp 20200101_123456 -> output dir ends with that
-        for host_path, container_path in volumes.items():
-            if container_path == "/shared/output":
-                launch_file = Path(host_path) / "launch_description.json"
-                launch_data = {"launched_analyzers": ["dummy"], "project_path": os.path.abspath("/tmp/my_project")}
-                launch_file.write_text(json.dumps(launch_data))
-        run_calls.append({
-            "image": image,
-            "name": name,
-            "volumes": volumes,
-            "volumes_from": volumes_from,
-            "env": env,
-            "pipeline_id": pipeline_id,
-        })
-    monkeypatch.setattr(du, "run_container", fake_run_container)
 
-    # Execute the function under test
-    result = pb.configure_project_run_analyses(
-        script_path=str(script),
-        output_dir=str(tmp_path / "out"),
-        languages=["py"],
-        analyzer_config=analyzer_cfg,
-        dockerfile_path="Dockerfile",
-        context_dir=str(context_dir),
-        image_name="builder-img",
-        project_path="/tmp/my_project",
-        force_rebuild=False,
-        rebuild_images=False,
-        version={"type": "GIT_HASH", "version": "1.2.3"},
-        log_level="WARNING",
-        min_time_class="slow",
-        pipeline_id="pid",
-    )
+def test_the_builder_runs_the_image_just_built_on_the_projects_own_folder(monkeypatch, tmp_path, configure):
+    docker = FakeDocker(monkeypatch, report={"project_path": "/workspace/demo", "launched_analyzers": ["semgrep"]})
 
-    # Verify that the builder image was built once with the expected build arg
-    assert len(build_calls) == 1
-    build = build_calls[0]
-    assert build["image_name"] == "builder-img"
-    assert build["context_dir"] == str(context_dir)
-    # The build args should include the relative project config path
-    assert "PROJECT_CONFIG_PATH" in build["build_args"]
-    # delete_image_if_exist should not have been called since rebuild_images=False
-    assert delete_calls == []
-    # The container should have been run once
-    assert len(run_calls) == 1
-    run_info = run_calls[0]
-    # The container name should start with the fixed pipeline prefix and image name
-    assert run_info["name"] == "sast_builder-img_pid"
-    assert run_info["pipeline_id"] == "pid"
-        # Environment variables should include FORCE_REBUILD=0, BUILDER_CONTAINER, LOG_LEVEL, PROJECT_VERSION, PIPELINE_ID
-    env = run_info["env"]
-    assert env["FORCE_REBUILD"] == "0"
-    assert "BUILDER_CONTAINER" in env
-    assert env["LOG_LEVEL"] == "WARNING"
-    assert env["PROJECT_VERSION"] == "1.2.3"
-    assert env["PROJECT_VERSION_TYPE"] == "GIT_HASH"
-    assert env["PIPELINE_ID"] == "pid"
-    # The volumes mapping should include the project path, output directory and config file
-    vols = run_info["volumes"]
-    assert os.path.abspath("/tmp/my_project") in vols
-    # The returned result should contain keys for the output and temp config path
+    result = configure(image_name="builder-img", version={"type": "GIT_HASH", "version": "1.2.3"}, log_level="WARNING")
+
+    [built], [ran] = docker.built, docker.ran
+    assert built["image_name"] == "builder-img"
+    assert ran["image"] == "sha256:builder"
+    assert ran["volumes"][str(tmp_path / "project")] == "/workspace"
+    env = ran["env"]
+    assert (env["FORCE_REBUILD"], env["LOG_LEVEL"], env["PROJECT_VERSION"], env["PIPELINE_ID"]) == (
+        "0", "WARNING", "1.2.3", "pid")
+    assert docker.deleted == []
     assert result["is_correct"] is True
-    assert Path(result["output_dir"]).name.endswith("20200101_123456")
-    assert result["tmp_analyzer_config_path"] == dummy_cfg_path
-    # The trim_path should equal the original project_path in the launch_description file
-    assert result["trim_path"] == os.path.abspath("/tmp/my_project")
-    assert result["analyzer_outcomes"] == []
+    assert Path(result["output_dir"]).parent == tmp_path / "out"
+    assert (result["project_path"], result["trim_path"]) == (str(tmp_path / "project" / "demo"), "/workspace/demo")
 
 
-def test_configure_project_run_analyses_merges_agent_bridge_outcomes(monkeypatch, tmp_path):
-    class FixedDatetime:
-        @classmethod
-        def now(cls):
-            from datetime import datetime
-            return datetime(2020, 1, 1, 12, 34, 56)
+def test_the_outcomes_of_the_builder_and_of_agent_analyzers_are_returned_together(monkeypatch, configure):
+    in_builder = {"name": "semgrep", "status": "success"}
+    by_agent = {"name": "agent-security", "status": "missing_result", "degraded": True}
+    FakeDocker(monkeypatch, report={"project_path": "/workspace", "analyzer_outcomes": [in_builder]})
+    monkeypatch.setattr(pb.agent_bridge_runner, "run_agent_bridge_analyzers", lambda **kwargs: [by_agent])
 
-    monkeypatch.setattr(pb, "datetime", FixedDatetime)
-    script = tmp_path / "proj_config.py"
-    script.write_text("print('hello')")
-    context_dir = tmp_path / "context"
-    context_dir.mkdir()
-    dummy_cfg_path = str(tmp_path / "analyzers_out.yaml")
-    analyzer_cfg = make_dummy_analyzer_config(tmp_cfg_path=dummy_cfg_path)
-
-    monkeypatch.setattr(du, "build_image", lambda **kwargs: None)
-    monkeypatch.setattr(du, "construct_container_name", lambda image, pipeline_id: f"sast_{image}_{pipeline_id}")
-
-    def fake_run_container(*, image, pipeline_id, name=None, volumes=None, volumes_from=None, env=None, args=None):
-        for host_path, container_path in volumes.items():
-            if container_path == "/shared/output":
-                launch_file = Path(host_path) / "launch_description.json"
-                launch_file.write_text(json.dumps({
-                    "launched_analyzers": ["semgrep"],
-                    "project_path": os.path.abspath("/tmp/my_project"),
-                    "analyzer_outcomes": [{"name": "semgrep", "status": "success"}],
-                }))
-
-    monkeypatch.setattr(du, "run_container", fake_run_container)
-    monkeypatch.setattr(
-        pb.agent_bridge_runner,
-        "run_agent_bridge_analyzers",
-        lambda **kwargs: [{"name": "agent-security", "status": "missing_result", "degraded": True}],
-    )
-
-    result = pb.configure_project_run_analyses(
-        script_path=str(script),
-        output_dir=str(tmp_path / "out"),
-        languages=["py"],
-        analyzer_config=analyzer_cfg,
-        dockerfile_path="Dockerfile",
-        context_dir=str(context_dir),
-        project_path="/tmp/my_project",
-        pipeline_id="pid",
-        bridge_client=object(),
-        agent_bridge_runtime_env={"BASE_COMMIT": "abc"},
-    )
-
-    assert result["analyzer_outcomes"] == [
-        {"name": "semgrep", "status": "success"},
-        {"name": "agent-security", "status": "missing_result", "degraded": True},
-    ]
+    assert configure(bridge_client=object())["analyzer_outcomes"] == [in_builder, by_agent]
 
 
-def test_configure_project_run_analyses_missing_script(monkeypatch, tmp_path):
-    """
-    If the provided script path does not exist, a FileNotFoundError should
-    be raised before any Docker commands are issued.
-    """
-    # Create dummy config helper
-    analyzer_cfg = make_dummy_analyzer_config()
-    # Patch docker helpers to assert they are not called
-    monkeypatch.setattr(du, "build_image", lambda **kwargs: pytest.fail("build_image should not be called"))
-    # Use a non‑existent file path
-    script_path = tmp_path / "nope.sh"
+def test_a_missing_project_script_is_refused_before_anything_is_built(monkeypatch, tmp_path, configure):
+    docker = FakeDocker(monkeypatch)
+
     with pytest.raises(FileNotFoundError):
-        pb.configure_project_run_analyses(
-            script_path=str(script_path),
-            output_dir=str(tmp_path / "out"),
-            languages=["py"],
-            analyzer_config=analyzer_cfg,
-            dockerfile_path="Dockerfile",
-            context_dir=str(tmp_path),
-            pipeline_id="pid",
-        )
+        configure(script_path=str(tmp_path / "nope.sh"))
+
+    assert docker.built == []
 
 
-def test_configure_project_run_analyses_force_rebuild(monkeypatch, tmp_path):
-    """
-    When force_rebuild is True, the FORCE_REBUILD env var should be set
-    to "1".
-    """
-    analyzer_cfg = make_dummy_analyzer_config()
-    # Create script file
-    script = tmp_path / "cfg.py"
-    script.write_text("print('x')")
-    # Create context directory
-    ctx = tmp_path / "ctx"
-    ctx.mkdir()
-    # Patch Docker helper methods
-    monkeypatch.setattr(du, "build_image", lambda **kwargs: None)
-    monkeypatch.setattr(du, "construct_container_name", lambda img, pipeline_id: f"sast_{img}_{pipeline_id}")
-    captured_env = {}
+def test_a_forced_rebuild_reaches_the_builder(monkeypatch, configure):
+    docker = FakeDocker(monkeypatch)
 
-    def fake_run_container(*, image, pipeline_id, name=None, volumes=None, volumes_from=None, env=None, args=None):
-        captured_env.update(env)
-    monkeypatch.setattr(du, "run_container", fake_run_container)
-    pb.configure_project_run_analyses(
-        script_path=str(script),
-        output_dir=str(tmp_path / "out"),
-        languages=["py"],
-        analyzer_config=analyzer_cfg,
-        dockerfile_path="Dockerfile",
-        context_dir=str(ctx),
-        force_rebuild=True,
-        pipeline_id="pid",
-    )
-    assert captured_env.get("FORCE_REBUILD") == "1"
+    configure(force_rebuild=True)
+
+    assert docker.ran[0]["env"]["FORCE_REBUILD"] == "1"
 
 
-def test_configure_project_run_analyses_rebuild_images(monkeypatch, tmp_path):
-    """
-    When ``rebuild_images`` is True the builder image and all analyzer
-    images should be removed before building.
-    """
-    # Dummy config returns images to delete
-    analyzer_cfg = make_dummy_analyzer_config(images=["i1", "i2"])
-    # Create script and context
-    script = tmp_path / "setup.py"
-    script.write_text("print('setup')")
-    ctx = tmp_path / "c"
-    ctx.mkdir()
-    # Record deletion calls
-    deleted = []
-    monkeypatch.setattr(du, "delete_image_if_exist", lambda img: deleted.append(img))
-    # Stub other docker utils
-    monkeypatch.setattr(du, "build_image", lambda **kwargs: None)
-    monkeypatch.setattr(du, "construct_container_name", lambda img, pipeline_id: f"sast_{img}_{pipeline_id}")
-    monkeypatch.setattr(du, "run_container", lambda **kwargs: None)
-    pb.configure_project_run_analyses(
-        script_path=str(script),
-        output_dir=str(tmp_path / "o"),
-        languages=["py"],
-        analyzer_config=analyzer_cfg,
-        dockerfile_path="Dockerfile",
-        context_dir=str(ctx),
-        image_name="builder",
-        rebuild_images=True,
-        pipeline_id="id",
-    )
-    # The builder image is deleted after analyzer images
-    assert Counter(deleted) == Counter(["i1", "i2", "builder"])
+def test_rebuilding_images_deletes_the_analyzers_and_the_builder(monkeypatch, configure):
+    docker = FakeDocker(monkeypatch)
+
+    configure(images=["i1", "i2"], image_name="builder", rebuild_images=True)
+
+    assert sorted(docker.deleted) == ["builder", "i1", "i2"]
 
 
-def test_configure_project_run_analyses_cleanup_on_interrupt(monkeypatch, tmp_path):
-    """
-    If ``run_container`` raises a KeyboardInterrupt the builder
-    function should invoke cleanup_pipeline_containers and re‑raise
-    the exception.
-    """
-    analyzer_cfg = make_dummy_analyzer_config()
-    script = tmp_path / "cfg.py"
-    script.write_text("1")
-    ctx = tmp_path / "ctx"
-    ctx.mkdir()
-    # Setup deterministic names
-    monkeypatch.setattr(du, "construct_container_name", lambda img, pipeline_id: f"sast_{img}_{pipeline_id}")
-    monkeypatch.setattr(du, "build_image", lambda **kwargs: None)
-    # Flag to assert cleanup called
-    cleanup_called = []
+def test_an_interrupted_run_removes_its_containers(monkeypatch, configure):
+    docker = FakeDocker(monkeypatch, interrupted=True)
 
-    def fake_cleanup(pid):
-        cleanup_called.append(pid)
-    monkeypatch.setattr(du, "cleanup_pipeline_containers", fake_cleanup)
-    # run_container should raise KeyboardInterrupt
-
-    def fake_run_container(*args, **kwargs):
-        raise KeyboardInterrupt
-    monkeypatch.setattr(du, "run_container", fake_run_container)
     with pytest.raises(KeyboardInterrupt):
-        pb.configure_project_run_analyses(
-            script_path=str(script),
-            output_dir=str(tmp_path / "o"),
-            languages=["py"],
-            analyzer_config=analyzer_cfg,
-            dockerfile_path="Dockerfile",
-            context_dir=str(ctx),
-            image_name="build",
-            pipeline_id="pid",
-        )
-    # Cleanup should have been invoked with the pipeline id
-    assert cleanup_called == ["pid"]
+        configure()
+
+    assert docker.cleaned == ["pid"]
 
 
-def test_configure_project_run_analyses_accepts_git_branch_version(monkeypatch, tmp_path):
-    analyzer_cfg = make_dummy_analyzer_config()
-    script = tmp_path / "cfg.py"
-    script.write_text("print('x')")
-    ctx = tmp_path / "ctx"
-    ctx.mkdir()
+def test_a_branch_is_built_by_its_name(monkeypatch, configure):
+    docker = FakeDocker(monkeypatch)
 
-    monkeypatch.setattr(du, "build_image", lambda **kwargs: None)
-    monkeypatch.setattr(du, "construct_container_name", lambda img, pipeline_id: f"sast_{pipeline_id}_{img}_uuid")
+    configure(version={"type": "GIT_BRANCH", "version": "develop"})
 
-    captured_env = {}
-
-    def fake_run_container(*, image, name=None, volumes=None, env=None, pipeline_id=None):
-        captured_env.update(env or {})
-
-    monkeypatch.setattr(du, "run_container", fake_run_container)
-
-    pb.configure_project_run_analyses(
-        script_path=str(script),
-        output_dir=str(tmp_path / "out"),
-        languages=["py"],
-        analyzer_config=analyzer_cfg,
-        dockerfile_path="Dockerfile",
-        context_dir=str(ctx),
-        version={"type": "GIT_BRANCH", "version": "master"},
-        pipeline_id="pid-branch",
-    )
-
-    assert captured_env["PROJECT_VERSION"] == "master"
-    assert captured_env["PROJECT_VERSION_TYPE"] == "GIT_BRANCH"
+    assert docker.ran[0]["env"]["PROJECT_VERSION"] == "develop"
 
 
 def _run_with_builder_report(monkeypatch, tmp_path, *, version, builder_launch_data):

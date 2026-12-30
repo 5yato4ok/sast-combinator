@@ -98,11 +98,12 @@ class DastContractSnapshot:
             },
         ),
         "V2RetestSchema": frozenset({"findings", "tier", "stand"}),
-        "V2RetestSubjectSchema": frozenset({"source_run", "finding_id", "address", "finding", "note"}),
+        "V2RetestSubjectSchema": frozenset({"finding_id", "addresses", "note"}),
         "V2RetestPreviewRequestSchema": frozenset({"target_id", "parameters", "retest"}),
-        "V2RetestPreviewSchema": frozenset({"tier", "stand", "env_rules", "refusal", "findings"}),
-        "V2PreviewedFindingSchema": frozenset({"finding_id", "title", "address", "refusal", "places"}),
-        "V2RetestPlaceSchema": frozenset({"tier", "stand", "address"}),
+        "V2RetestPreviewSchema": frozenset({"refusal", "findings", "environments"}),
+        "V2PreviewedFindingSchema": frozenset({"refusal", "places"}),
+        "V2RetestPlaceSchema": frozenset({"address"}),
+        "V2RetestEnvironmentSchema": frozenset({"tier", "stand", "label"}),
     }
     #: The bodies AIST sends: a field the provider starts to require and AIST does not send refuses every request.
     REQUEST_SCHEMAS: ClassVar[frozenset[str]] = frozenset(

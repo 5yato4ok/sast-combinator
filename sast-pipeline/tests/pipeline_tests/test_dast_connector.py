@@ -509,10 +509,7 @@ def test_a_start_names_the_findings_to_re_test_and_an_ordinary_one_has_no_such_f
     assert "retest" not in ordinary
 
     asked = {
-        "findings": [{
-            "finding_id": "dast-1", "address": "https://api.example.test", "source_run": "run-1",
-            "note": "Fixed in 2.4", "finding": {"title": "Cross-tenant object access"},
-        }],
+        "findings": [{"finding_id": "dast-1", "addresses": ["https://api.example.test"], "note": "Fixed in 2.4"}],
         "tier": "prod", "stand": "",
     }
     assert DastStartCommand.from_wire({**ordinary, "retest": asked}).to_wire()["retest"] == asked

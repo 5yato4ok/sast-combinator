@@ -167,35 +167,28 @@ def _text(value: object, name: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class DastRetestSubject:
-    """One finding a run is asked to re-test, and where."""
+    """One finding a run is asked to re-test, and what the requester said about it."""
 
     # The `unique_id_from_tool` the provider exported the finding under; its answer carries it back.
     finding_id: str
-    # Blank re-tests it where it was found.
-    address: str = ""
-    source_run: str = ""
+    # Where to check it; empty leaves that to the provider.
+    addresses: tuple[str, ...] = ()
     note: str = ""
-    # The finding's text, for a provider that no longer holds it.
-    finding: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_wire(cls, payload: object) -> DastRetestSubject:
         data = _mapping(payload, "retest finding")
-        _exact_fields(data, {"finding_id", "address", "source_run", "note", "finding"}, "retest finding")
+        _exact_fields(data, {"finding_id", "addresses", "note"}, "retest finding")
+        if not isinstance(data["addresses"], list):
+            raise DastContractError("retest addresses must be a list")
         return cls(
             finding_id=_required_string(data["finding_id"], "retest finding_id", max_length=500),
-            finding=deepcopy(_mapping(data["finding"], "retest finding text")),
-            **{name: _text(data[name], f"retest {name}") for name in ("address", "source_run", "note")},
+            addresses=tuple(_text(address, "retest address") for address in data["addresses"]),
+            note=_text(data["note"], "retest note"),
         )
 
     def to_wire(self) -> dict[str, Any]:
-        return {
-            "finding_id": self.finding_id,
-            "address": self.address,
-            "source_run": self.source_run,
-            "note": self.note,
-            "finding": deepcopy(self.finding),
-        }
+        return {"finding_id": self.finding_id, "addresses": list(self.addresses), "note": self.note}
 
 
 @dataclass(frozen=True, slots=True)

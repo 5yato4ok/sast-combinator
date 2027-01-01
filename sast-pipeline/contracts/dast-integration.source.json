@@ -1,7 +1,7 @@
 {
   "artifact": "dast-integration.openapi.json",
-  "artifact_sha256": "4e47120e6605ed4394e96ea27cf9c46ee3edfe95e6298244631ed5a730fe19ad",
+  "artifact_sha256": "8772c06ea74e88965d13ec15e8d38e20112e29204df225247fd059ad0824ff30",
   "provider_artifact": "contracts/dast-integration.openapi.json",
-  "provider_git_revision": "2af6495d1b345fef7ea218389c02b6b2b4d0f034",
+  "provider_git_revision": "b531d352f5ba7f5a3d92787f9e3bde37ab872a8a",
   "provider_repository": "dast/Claude_Project_Folder"
 }
